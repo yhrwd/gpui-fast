@@ -1,2 +1,3 @@
 /target
+/Cargo.lock
 /compat/gpu-gallery/target/

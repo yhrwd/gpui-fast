@@ -46,6 +46,7 @@ pub(crate) const HOVER_FREEZE: Duration = Duration::from_millis(100);
 pub(crate) struct HoverFreeze {
     last_wheel: Option<(Instant, Point<Pixels>)>,
     fingers: Fingers,
+    thaw_pending: bool,
     /// Off in the crate's own tests, which scroll under a still pointer to
     /// test what hover does as rows move; see [`set_enabled`].
     enabled: bool,
@@ -198,6 +199,7 @@ impl Default for HoverFreeze {
         Self {
             last_wheel: None,
             fingers: Fingers::default(),
+            thaw_pending: false,
             enabled: !cfg!(test),
             hovered: Vec::new(),
         }
@@ -213,17 +215,37 @@ pub(crate) fn note_wheel(window: &mut Window, cx: &mut App, event: &ScrollEvent)
     }
     freeze.last_wheel = Some((Instant::now(), window.mouse_position));
     freeze.fingers = freeze.fingers.after(event.touch_phase, event.delta);
+    if freeze.thaw_pending || freeze.fingers == Fingers::Scrolling {
+        return;
+    }
+    freeze.thaw_pending = true;
     window
         .spawn(cx, async move |cx| {
-            cx.background_executor()
-                .timer(HOVER_FREEZE + Duration::from_millis(10))
-                .await;
-            cx.update(|window, _| {
-                if !frozen(window) {
-                    window.refresh();
-                }
-            })
-            .ok();
+            let mut delay = HOVER_FREEZE;
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = cx.update(|window, _| {
+                    let freeze = &mut window.fast_layers.hover_freeze;
+                    // Coalesce all wheel packets. The pointer may have moved,
+                    // but an older wakeup must not refresh during a new burst.
+                    if freeze.fingers != Fingers::Scrolling
+                        && let Some((at, _)) = freeze.last_wheel
+                    {
+                        let remaining = HOVER_FREEZE.saturating_sub(at.elapsed());
+                        if !remaining.is_zero() {
+                            return Some(remaining);
+                        }
+                        freeze.last_wheel = None;
+                        freeze.thaw_pending = false;
+                        window.refresh();
+                    } else {
+                        freeze.thaw_pending = false;
+                    }
+                    None
+                });
+                let Ok(Some(remaining)) = next else { break };
+                delay = remaining;
+            }
         })
         .detach();
 }
