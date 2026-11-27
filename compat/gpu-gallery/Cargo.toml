@@ -1,0 +1,34 @@
+[package]
+name = "hhmmcl-gpu-gallery"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+autoexamples = false
+
+# Standalone demo manifest: builds the gallery against this checkout's crates.
+[workspace]
+resolver = "2"
+
+[[bin]]
+name = "gpu_gallery"
+path = "examples/gpu_gallery.rs"
+
+[target.'cfg(windows)'.dependencies]
+gpui_fast = { package = "gpui", path = "../../crates/gpui", default-features = false, features = ["windows-manifest"] }
+gpui_platform_fast = { package = "gpui_platform", path = "../../crates/gpui_platform", default-features = false }
+gpui_windows = { package = "gpui_windows", path = "../../crates/gpui_windows", default-features = false }
+anyhow = "1"
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+tobj = { version = "4", default-features = false }
+windows = { version = "0.62.2", features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Dxgi_Common"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+gpui_fast = { package = "gpui", path = "../../crates/gpui", default-features = false, features = ["test-support"] }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
