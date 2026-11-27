@@ -45,6 +45,7 @@ pub(crate) const HOVER_FREEZE: Duration = Duration::from_millis(100);
 pub(crate) struct HoverFreeze {
     last_wheel: Option<(Instant, Point<Pixels>)>,
     fingers: Fingers,
+    thaw_pending: bool,
     /// Off in the crate's own tests, which scroll under a still pointer to
     /// test what hover does as rows move; see [`set_enabled`].
     enabled: bool,
@@ -197,6 +198,7 @@ impl Default for HoverFreeze {
         Self {
             last_wheel: None,
             fingers: Fingers::default(),
+            thaw_pending: false,
             enabled: !cfg!(test),
             hovered: Vec::new(),
         }
@@ -205,6 +207,11 @@ impl Default for HoverFreeze {
 
 /// Notes a wheel event at the pointer's position, and draws the window again
 /// once hover is no longer held still for it.
+fn thaw_remaining(last_wheel: Instant, now: Instant) -> Option<Duration> {
+    let remaining = HOVER_FREEZE.saturating_sub(now.duration_since(last_wheel));
+    (!remaining.is_zero()).then_some(remaining)
+}
+
 pub(crate) fn note_wheel(window: &mut Window, cx: &mut App, event: &ScrollEvent) {
     let freeze = &mut window.fast_layers.hover_freeze;
     if !freeze.enabled {
@@ -212,17 +219,37 @@ pub(crate) fn note_wheel(window: &mut Window, cx: &mut App, event: &ScrollEvent)
     }
     freeze.last_wheel = Some((Instant::now(), window.mouse_position));
     freeze.fingers = freeze.fingers.after(event.touch_phase, event.delta);
+    if freeze.thaw_pending || freeze.fingers == Fingers::Scrolling {
+        return;
+    }
+    freeze.thaw_pending = true;
     window
         .spawn(cx, async move |cx| {
-            cx.background_executor()
-                .timer(HOVER_FREEZE + Duration::from_millis(10))
-                .await;
-            cx.update(|window, _| {
-                if !frozen(window) {
-                    window.refresh();
-                }
-            })
-            .ok();
+            let mut delay = HOVER_FREEZE;
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = cx.update(|window, _| {
+                    let freeze = &mut window.fast_layers.hover_freeze;
+                    // Coalesce all wheel packets. The pointer may have moved,
+                    // but an older wakeup must not refresh during a new burst.
+                    if freeze.fingers != Fingers::Scrolling
+                        && let Some((at, _)) = freeze.last_wheel
+                        && let Some(remaining) = thaw_remaining(at, Instant::now())
+                    {
+                        return Some(remaining);
+                    }
+                    if freeze.fingers != Fingers::Scrolling && freeze.last_wheel.is_some() {
+                        freeze.last_wheel = None;
+                        freeze.thaw_pending = false;
+                        window.refresh();
+                    } else {
+                        freeze.thaw_pending = false;
+                    }
+                    None
+                });
+                let Ok(Some(remaining)) = next else { break };
+                delay = remaining;
+            }
         })
         .detach();
 }
@@ -282,11 +309,13 @@ impl HoverFreeze {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOVER_FREEZE, frozen};
+    use super::{HOVER_FREEZE, frozen, thaw_remaining};
     use crate::{
         Context, IntoElement, MouseMoveEvent, PlatformInput, Render, ScrollDelta, ScrollEvent,
         Styled as _, TestAppContext, TouchPhase, Window, WindowHandle, div, point, px,
     };
+    use scheduler::Instant;
+    use std::time::Duration;
 
     struct Page;
 
@@ -383,5 +412,18 @@ mod tests {
             })
             .unwrap();
         assert!(!window.update(cx, |_, window, _| frozen(window)).unwrap());
+    }
+
+    #[test]
+    fn a_wheel_burst_moves_the_thaw_deadline() {
+        let wakeup = Instant::now();
+        let first_wheel = wakeup.checked_sub(HOVER_FREEZE).unwrap();
+        let last_wheel = wakeup.checked_sub(Duration::from_millis(10)).unwrap();
+
+        assert_eq!(thaw_remaining(first_wheel, wakeup), None);
+        assert_eq!(
+            thaw_remaining(last_wheel, wakeup),
+            Some(Duration::from_millis(90))
+        );
     }
 }

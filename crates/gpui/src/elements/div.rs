@@ -2643,7 +2643,11 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
-        self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
+        // This field reports what happened when the element painted. Style and
+        // listener code records its own hover dependencies where it uses them.
+        // Recording the field itself would invalidate even a plain container
+        // whenever the pointer crosses it.
+        self.hovered = hitbox.map(|hitbox| hitbox.id.hovered_now(window));
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,
             |element_state, window| {
@@ -2997,7 +3001,7 @@ impl Interactivity {
             let current_view = window.current_view();
             let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
 
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            window.on_hover_mouse_move(move |_, phase, window, cx| {
                 let hovered = hitbox.is_hovered(window);
                 let was_hovered = hover_state
                     .as_ref()
@@ -3027,7 +3031,7 @@ impl Interactivity {
                 let current_view = window.current_view();
                 let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
 
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                window.on_hover_mouse_move(move |_, phase, window, cx| {
                     let group_hovered = group_hitbox_id.is_hovered(window);
                     let was_group_hovered = hover_state
                         .as_ref()
@@ -3119,50 +3123,53 @@ impl Interactivity {
                     }
                 });
 
-                window.on_mouse_event({
-                    let pending_mouse_down = pending_mouse_down.clone();
-                    let hitbox = hitbox.clone();
-                    move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Capture {
-                            return;
-                        }
+                if drag_listener.is_some() {
+                    window.on_mouse_event({
+                        let pending_mouse_down = pending_mouse_down.clone();
+                        let hitbox = hitbox.clone();
+                        move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                return;
+                            }
 
-                        let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                        if let Some(mouse_down) = pending_mouse_down.clone()
-                            && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
-                            && let Some(listener) = drag_listener.take()
-                            && mouse_down.button == MouseButton::Left
-                        {
-                            *clicked_state.borrow_mut() = ElementClickedState::default();
-                            let cursor_offset = event.position - hitbox.origin;
-                            let drag = (listener.render)(
-                                listener.value.as_ref(),
-                                cursor_offset,
-                                window,
-                                cx,
-                            );
-                            let external_payload_source =
-                                listener.external_payload.map(|external_payload| {
-                                    let value = listener.value.clone();
-                                    Box::new(move |window: &mut Window, cx: &mut App| {
-                                        external_payload(value.as_ref(), window, cx)
-                                    })
-                                        as ExternalDragPayloadSource
+                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            if let Some(mouse_down) = pending_mouse_down.clone()
+                                && !cx.has_active_drag()
+                                && (event.position - mouse_down.position).magnitude()
+                                    > DRAG_THRESHOLD
+                                && let Some(listener) = drag_listener.take()
+                                && mouse_down.button == MouseButton::Left
+                            {
+                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                                let cursor_offset = event.position - hitbox.origin;
+                                let drag = (listener.render)(
+                                    listener.value.as_ref(),
+                                    cursor_offset,
+                                    window,
+                                    cx,
+                                );
+                                let external_payload_source =
+                                    listener.external_payload.map(|external_payload| {
+                                        let value = listener.value.clone();
+                                        Box::new(move |window: &mut Window, cx: &mut App| {
+                                            external_payload(value.as_ref(), window, cx)
+                                        })
+                                            as ExternalDragPayloadSource
+                                    });
+                                cx.active_drag = Some(AnyDrag {
+                                    view: drag,
+                                    value: listener.value,
+                                    cursor_offset,
+                                    cursor_style: drag_cursor_style,
+                                    external_payload_source,
                                 });
-                            cx.active_drag = Some(AnyDrag {
-                                view: drag,
-                                value: listener.value,
-                                cursor_offset,
-                                cursor_style: drag_cursor_style,
-                                external_payload_source,
-                            });
-                            pending_mouse_down.take();
-                            window.refresh();
-                            cx.stop_propagation();
+                                pending_mouse_down.take();
+                                window.refresh();
+                                cx.stop_propagation();
+                            }
                         }
-                    }
-                });
+                    });
+                }
 
                 if is_focused {
                     // Record the focus generation at which an enter/space key
@@ -3473,7 +3480,7 @@ impl Interactivity {
             let was_hovered = group_hitbox.is_hovered(window);
             let current_view = window.current_view();
             let subtrees = crate::fast::retained::enclosing_retained_subtrees(window);
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            window.on_hover_mouse_move(move |_, phase, window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
                     crate::fast::retained::invalidate_retained_subtrees(window, &subtrees);

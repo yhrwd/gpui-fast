@@ -46,6 +46,9 @@ pub(crate) struct LayerInput {
     /// next time the container is prepainted, though nothing it is built
     /// from changed: it is about to see input (see [`before_dispatch`]).
     pub(crate) rebuild: bool,
+    /// At least one listener may use geometry captured when the layer painted.
+    /// Kept for the life of the layer because retained rows replay listeners.
+    has_geometry_sensitive_move: bool,
     /// The container's clip rect in window space, last frame.
     pub(crate) viewport: Bounds<Pixels>,
     /// The retained subtree of the view holding the container, last frame.
@@ -171,12 +174,7 @@ pub(crate) fn before_dispatch(window: &mut Window, cx: &mut App, event: &Platfor
     }
     // The element a move lands on, as last frame hit tested it.
     let moved_onto = match event {
-        PlatformInput::MouseMove(event) => window
-            .rendered_frame
-            .hit_test(event.position)
-            .ids
-            .first()
-            .copied(),
+        PlatformInput::MouseMove(_) => window.hit_test_rendered_frame().ids.first().copied(),
         _ => None,
     };
     let reaches: &dyn Fn(&Window, &Layer) -> bool = match event {
@@ -190,11 +188,12 @@ pub(crate) fn before_dispatch(window: &mut Window, cx: &mut App, event: &Platfor
         // content — are hit tested against the content's translated
         // hitboxes, which is all its hover handling needs, and must not
         // rebuild it on every frame of the drag.
-        PlatformInput::MouseMove(_) => &|_, layer| {
-            moved_onto.is_some_and(|id| {
-                layer.input.hitboxes.iter().any(|hitbox| hitbox.id == id)
-                    || layer.rows.holds_hitbox(id)
-            })
+        PlatformInput::MouseMove(event) => &|_, layer| {
+            (event.pressed_button.is_some() || layer.input.has_geometry_sensitive_move)
+                && moved_onto.is_some_and(|id| {
+                    layer.input.hitboxes.iter().any(|hitbox| hitbox.id == id)
+                        || layer.rows.holds_hitbox(id)
+                })
         },
         // Presses, releases and drops, wherever they land: a press starts
         // what later moves continue (a drag, a selection) with the bounds
@@ -251,6 +250,15 @@ pub(crate) fn before_dispatch(window: &mut Window, cx: &mut App, event: &Platfor
     window.draw(cx).clear(cx);
     if let Some(engine) = window.layout_engine.as_mut() {
         engine.retention.stats.layer_rebuilds_for_input += rebuilt as u64;
+    }
+}
+
+/// Marks an arbitrary mouse move listener registered while a layer paints.
+pub(crate) fn note_geometry_sensitive_move(window: &mut Window) {
+    if let Some(painting) = &window.fast_layers.painting
+        && let Some(layer) = window.fast_layers.layers.get_mut(&painting.id)
+    {
+        layer.input.has_geometry_sensitive_move = true;
     }
 }
 

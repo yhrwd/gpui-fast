@@ -2895,16 +2895,17 @@ mod policies {
     }
 
     #[crate::test]
-    fn an_animation_frame_requested_inside_the_content_makes_it_ineligible(
-        cx: &mut TestAppContext,
-    ) {
+    fn an_animation_frame_requested_inside_the_content_keeps_its_layer(cx: &mut TestAppContext) {
         if !crate::fast::layers::COMPILED {
             return;
         }
         let handle = page(cx, false);
         let window = handle.into();
         // Asks for an animation frame from its prepaint, inside the scroll
-        // container, without a view of its own.
+        // container, without a view of its own. What it animates changes
+        // every frame, but only where it paints: the frames that follow
+        // repaint the content into the tiles that changed and composite the
+        // rest, instead of dropping the layer for the animation.
         with_extra(cx, handle, || {
             canvas(
                 |_, window, _| window.request_animation_frame(),
@@ -2915,9 +2916,57 @@ mod policies {
         });
         promote(cx, window);
         for _ in 0..4 {
-            assert_eq!(scroll(cx, window, -5.), Some(Decision::Bypass));
-            assert!(!has_record(cx, window));
+            assert_eq!(scroll(cx, window, -5.), Some(Decision::Composite));
+            assert!(has_record(cx, window));
         }
+        assert_eq!(layers_demoted(cx, window), 0);
+    }
+
+    /// Smooth scrolling eases a container's offset over frames, asking for a
+    /// scroll ease frame from prepaint on each (see
+    /// [`crate::Window::request_scroll_ease_frame`]). The easing moves the
+    /// container's offset, not its content: the layer composites at the
+    /// eased offset, as it does for a scrollbar drag, instead of being
+    /// bypassed for an animation and dropped with a doubling retry cooldown.
+    #[crate::test]
+    fn eased_smooth_scrolling_composites(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let handle = page(cx, false);
+        let window = handle.into();
+        // The easing wrapper, in the content from the start so that adding
+        // it is not a change of a painted layer's content: each frame it
+        // asks for a scroll ease frame.
+        with_extra(cx, handle, || {
+            canvas(
+                |_, window, _| window.request_scroll_ease_frame(),
+                |_, _, _, _| {},
+            )
+            .h(px(10.))
+            .into_any_element()
+        });
+        promote(cx, window);
+        // Each frame eases the offset and notifies the view, as the easing
+        // does.
+        for step in 0..12 {
+            frame_after(cx, window, |cx| {
+                handle
+                    .update(cx, |page, _, cx| {
+                        let offset = page.handle.offset();
+                        page.handle.set_offset(point(offset.x, offset.y - px(3.)));
+                        cx.notify();
+                    })
+                    .unwrap();
+            });
+            assert_eq!(
+                decision(cx, window),
+                Some(Decision::Composite),
+                "step {step}"
+            );
+        }
+        assert!(has_record(cx, window));
+        assert_eq!(layers_demoted(cx, window), 0);
     }
 
     #[crate::test]
@@ -3455,6 +3504,7 @@ mod input {
         /// Paints the page's background translucent, which a layer's tiles
         /// cannot be cleared with.
         translucent: bool,
+        hover_only: bool,
     }
 
     /// What a row of an [`InputPage`] is dragged as.
@@ -3487,14 +3537,18 @@ mod input {
                     .w(px(100.))
                     .h(px(ROW_HEIGHT))
                     .bg(rgb(0x100000 + index as u32 * 0x10))
-                    .on_click(move |_, _, _| clicks.borrow_mut().push(index))
-                    .on_drag(DraggedRow, |_, _, _, cx| cx.new(|_| super::EmptyView))
-                    .on_drag_move::<DraggedRow>(move |event, _, _| {
-                        drags
-                            .borrow_mut()
-                            .push((index, event.bounds, event.event.position))
-                    })
-                    .child(noting_canvas(index, self.seen.clone()));
+                    .on_click(move |_, _, _| clicks.borrow_mut().push(index));
+                let row = if self.hover_only {
+                    row.hover(|style| style.bg(rgb(0xa0a0a0)))
+                } else {
+                    row.on_drag(DraggedRow, |_, _, _, cx| cx.new(|_| super::EmptyView))
+                        .on_drag_move::<DraggedRow>(move |event, _, _| {
+                            drags
+                                .borrow_mut()
+                                .push((index, event.bounds, event.event.position))
+                        })
+                };
+                let row = row.child(noting_canvas(index, self.seen.clone()));
                 if index == 2 {
                     let keys = self.keys.clone();
                     row.track_focus(&self.focus)
@@ -3542,6 +3596,15 @@ mod input {
         inner: Option<ScrollHandle>,
         tooltip: bool,
     ) -> WindowHandle<InputPage> {
+        input_page_for_interaction(cx, inner, tooltip, false)
+    }
+
+    fn input_page_for_interaction(
+        cx: &mut TestAppContext,
+        inner: Option<ScrollHandle>,
+        tooltip: bool,
+        hover_only: bool,
+    ) -> WindowHandle<InputPage> {
         let window = cx.add_window(move |_, cx| InputPage {
             handle: ScrollHandle::new(),
             clicks: Rc::default(),
@@ -3552,6 +3615,7 @@ mod input {
             inner,
             tooltip,
             translucent: false,
+            hover_only,
         });
         draw(cx, window.into());
         draw(cx, window.into());
@@ -3889,14 +3953,35 @@ mod input {
         draw(cx, window);
         dispatch(cx, window, [mouse_move(point(px(40.), px(70.)), false)]);
         assert_eq!(rebuilds(cx, window), 1);
-        // Outside the viewport, a move after a scroll does not rebuild. (The
-        // first scroll moves the pointer off the rows, a hover change.)
+        // Outside the viewport, even a move after compositing does not rebuild.
         scroll(cx, window, -20.);
-        // Repeated broad repaints now fall back rather than keeping the
-        // expensive overscan alive.
-        assert_eq!(scroll(cx, window, -20.), Some(Decision::Bypass));
+        assert_eq!(scroll(cx, window, -20.), Some(Decision::Composite));
         dispatch(cx, window, [mouse_move(point(px(300.), px(300.)), false)]);
         assert_eq!(rebuilds(cx, window), 1);
+    }
+
+    #[crate::test]
+    fn hover_only_move_after_scroll_uses_translated_hitboxes(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let page = input_page_for_interaction(cx, None, false, true);
+        let window = page.into();
+        assert_eq!(
+            scroll_five_times(cx, window),
+            vec![Some(Decision::Composite); 3]
+        );
+        let position = point(px(20.), px(50.));
+        dispatch(cx, window, [mouse_move(position, false)]);
+        assert_eq!(rebuilds(cx, window), 0);
+        click(cx, window, position);
+        page.read_with(cx, |page, _| {
+            assert_eq!(*page.clicks.borrow(), vec![7]);
+            let seen = page.seen.borrow();
+            assert_eq!(seen.len(), 1);
+            assert!(seen[0].1.contains(&position));
+        })
+        .unwrap();
     }
 
     /// Whether a row's hitbox takes the pointer at `position`.

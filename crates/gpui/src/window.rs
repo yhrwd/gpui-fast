@@ -797,14 +797,7 @@ impl HitboxId {
         if let Some(hovered) = crate::fast::retained::note_hover_read(window, self) {
             return hovered;
         }
-        // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
-            return true;
-        }
-        if crate::fast::layers::hover_freeze::hides_hover(window) {
-            return false;
-        }
-        self.hit_test(window)
+        self.hovered_now(window)
     }
 
     /// Checks if the hitbox with this ID is currently hovered, regardless of the last
@@ -1302,6 +1295,8 @@ pub struct Window {
     pub(crate) default_prevented: bool,
     pub(crate) mouse_position: Point<Pixels>,
     pub(crate) mouse_hit_test: HitTest,
+    // A hit test is reusable only against the same rendered frame.
+    rendered_hit_test_at: Option<(Point<Pixels>, bool)>,
     pub(crate) fast_pointer_outside: bool,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2501,6 +2496,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            rendered_hit_test_at: None,
             fast_pointer_outside: false,
             modifiers,
             capslock,
@@ -3124,6 +3120,34 @@ impl Window {
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
         crate::fast::layers::invalidate::note_animation_frame(self, entity);
+        self.on_next_frame(move |_, cx| cx.notify(entity));
+    }
+
+    /// Schedules a frame that eases a scroll container's own offset (gpui-fast
+    /// extension, for smooth scrolling that drives a `ScrollHandle` itself).
+    ///
+    /// Like [`Self::request_animation_frame`], it notifies the view current
+    /// when it is asked for on the next frame, so call it from where the
+    /// easing runs, right after it set the offset it moves toward.
+    ///
+    /// Unlike [`Self::request_animation_frame`], it does not record an
+    /// animation-frame request against the element being drawn. What the
+    /// easing animates is the container's offset, not its content: the layers
+    /// already take the set offset in as one notification for the scroll
+    /// ([`crate::fast::layers::invalidate::ScrollLog::take_offsets_set`]),
+    /// which balances this one, and composite the layer at the new offset. A
+    /// recorded request would instead make every eased frame ineligible
+    /// ([`crate::fast::layers::policy::eligible`] treats anything inside the
+    /// container that asks for animation frames as content that changes every
+    /// frame), dropping the layer with a doubling retry cooldown and
+    /// defeating the tile cache for as long as the easing runs.
+    ///
+    /// Only easing that moves a container's offset belongs here. An element
+    /// whose pixels change while the offset eases — a spinner in a row, say —
+    /// still asks through [`Self::request_animation_frame`], which keeps its
+    /// container off its layer while it runs.
+    pub fn request_scroll_ease_frame(&self) {
+        let entity = self.current_view();
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
@@ -3964,6 +3988,7 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
+        self.rendered_hit_test_at = None;
         self.next_frame.clear();
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
@@ -4196,6 +4221,7 @@ impl Window {
 
         crate::fast::stats::FramePhaseTimes::end_prepaint(&mut self.fast_layout.phase_times);
         crate::fast::composition::finish_input(self);
+        self.rendered_hit_test_at = None;
         self.mouse_hit_test = crate::fast::pointer::hit_test(self, &self.next_frame);
 
         // Now actually paint the elements.
@@ -6004,6 +6030,24 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn on_mouse_event<Event: MouseEvent>(
         &mut self,
+        listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        if std::any::TypeId::of::<Event>() == std::any::TypeId::of::<MouseMoveEvent>() {
+            crate::fast::layers::input::note_geometry_sensitive_move(self);
+        }
+        self.push_mouse_listener(listener);
+    }
+
+    /// A hover-style handler uses hitbox IDs and never reads captured geometry.
+    pub(crate) fn on_hover_mouse_move(
+        &mut self,
+        listener: impl FnMut(&MouseMoveEvent, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.push_mouse_listener(listener);
+    }
+
+    fn push_mouse_listener<Event: MouseEvent>(
+        &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
@@ -6523,9 +6567,18 @@ impl Window {
         });
     }
 
+    pub(crate) fn hit_test_rendered_frame(&mut self) -> &HitTest {
+        let key = (self.mouse_position, self.fast_pointer_outside);
+        if self.rendered_hit_test_at != Some(key) {
+            self.mouse_hit_test = crate::fast::pointer::hit_test(self, &self.rendered_frame);
+            self.rendered_hit_test_at = Some(key);
+        }
+        &self.mouse_hit_test
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         crate::fast::dependencies::read_pointer(self);
-        self.mouse_hit_test = crate::fast::pointer::hit_test(self, &self.rendered_frame);
+        self.hit_test_rendered_frame();
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {

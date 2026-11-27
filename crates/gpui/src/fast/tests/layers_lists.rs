@@ -245,6 +245,15 @@ mod uniform {
         tint: bool,
         background: crate::Hsla,
         pub(super) rendered: Rc<RefCell<Vec<Range<usize>>>>,
+        /// The list's scroll handle, for tests that ease the offset
+        /// programmatically, as smooth scrolling does.
+        pub(super) scroll: crate::UniformListScrollHandle,
+        /// An extra element beside the list, for tests that drive it from
+        /// prepaint.
+        pub(super) extra: Option<Rc<dyn Fn() -> crate::AnyElement>>,
+        /// Whether every row asks for an animation frame from its prepaint,
+        /// as a hover fade painted in a row does.
+        pub(super) animated: bool,
     }
 
     impl Render for UniformPage {
@@ -252,7 +261,8 @@ mod uniform {
             let rendered = self.rendered.clone();
             let row_height = self.row_height;
             let tint = self.tint;
-            div().size_full().bg(self.background).child(
+            let animated = self.animated;
+            let mut panel = div().size_full().bg(self.background).child(
                 crate::uniform_list(
                     "list",
                     self.count,
@@ -260,18 +270,31 @@ mod uniform {
                         rendered.borrow_mut().push(range.clone());
                         range
                             .map(|row| {
-                                div().w(px(VIEWPORT_WIDTH)).h(px(row_height)).bg(if tint {
-                                    rgb(0x224466).into()
-                                } else {
-                                    row_color(row)
-                                })
+                                let mut row =
+                                    div().w(px(VIEWPORT_WIDTH)).h(px(row_height)).bg(if tint {
+                                        rgb(0x224466).into()
+                                    } else {
+                                        row_color(row)
+                                    });
+                                if animated {
+                                    row = row.child(crate::canvas(
+                                        |_, window, _| window.request_animation_frame(),
+                                        |_, _, _, _| {},
+                                    ));
+                                }
+                                row
                             })
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.scroll)
                 .w(px(VIEWPORT_WIDTH))
                 .h(px(VIEWPORT_HEIGHT)),
-            )
+            );
+            if let Some(extra) = &self.extra {
+                panel = panel.child(extra());
+            }
+            panel
         }
     }
 
@@ -296,6 +319,9 @@ mod uniform {
             tint: false,
             background: rgb(0xffffff).into(),
             rendered: log,
+            scroll: crate::UniformListScrollHandle::new(),
+            extra: None,
+            animated: false,
         });
         open_at(cx, window.into(), scale_factor);
         (window, rendered)
@@ -546,6 +572,99 @@ mod uniform {
         }
         wheel(cx, window, -ROW_HEIGHT);
         assert_eq!(decision(cx, window), Some(Decision::Composite));
+        assert_eq!(
+            with_window(cx, window, |window, _| window.layout_stats().layers_demoted),
+            0
+        );
+    }
+
+    /// Smooth scrolling eases a list's offset over frames, asking for a
+    /// scroll ease frame from prepaint on each (see
+    /// [`crate::Window::request_scroll_ease_frame`]). The easing moves the
+    /// list's offset, not its content: the layer composites the rows it
+    /// holds at the eased offset, rendering at most those a frame uncovers,
+    /// and is neither bypassed nor demoted for the easing.
+    #[crate::test]
+    fn eased_smooth_scrolling_composites(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, _log) = page(cx, 1000);
+        let window = handle.into();
+        // The easing wrapper, beside the list from the start so that adding
+        // it is not a change of a painted layer's content: each frame it
+        // asks for a scroll ease frame.
+        let list_scroll = handle
+            .update(cx, |page, _, _| {
+                let scroll = page.scroll.0.borrow().base_handle.clone();
+                page.extra = Some(Rc::new(move || {
+                    crate::canvas(
+                        |_, window, _| window.request_scroll_ease_frame(),
+                        |_, _, _, _| {},
+                    )
+                    .h(px(1.))
+                    .into_any_element()
+                }));
+                scroll
+            })
+            .unwrap();
+        promote(cx, window);
+        // Each frame eases the offset and notifies the view, as the easing
+        // does. The row callback count is not an invariant here: this fixture
+        // notifies the view that owns the list, unlike the retained list views
+        // used by the launcher.
+        for step in 0..12 {
+            // The frame that follows the eased offset and its notification,
+            // unless the notification drew it.
+            let frame = with_window(cx, window, |window, _| window.fast_layers.frame);
+            let offset = list_scroll.offset();
+            list_scroll.set_offset(crate::point(offset.x, offset.y - px(3.)));
+            handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+            if with_window(cx, window, |window, _| window.fast_layers.frame) == frame {
+                draw(cx, window);
+            }
+            assert_eq!(
+                decision(cx, window),
+                Some(Decision::Composite),
+                "step {step}"
+            );
+        }
+        assert_eq!(
+            with_window(cx, window, |window, _| window.layout_stats().layers_demoted),
+            0
+        );
+    }
+
+    /// A hover fade in a row (HHMMCL's rippler port) animates for a few
+    /// hundred milliseconds, each frame notifying the view and asking for an
+    /// animation frame from paint. The list keeps its layer: the rows it
+    /// shows render again into the tiles that changed and the rest
+    /// composite, instead of the layer being dropped for the animation with
+    /// a doubling cooldown that would keep the scrolls after it off the
+    /// layer.
+    #[crate::test]
+    fn an_animation_inside_the_content_keeps_its_layer(cx: &mut TestAppContext) {
+        if !crate::fast::layers::COMPILED {
+            return;
+        }
+        let (handle, _) = page(cx, 1000);
+        let window = handle.into();
+        handle
+            .update(cx, |page, _, _| page.animated = true)
+            .unwrap();
+        draw(cx, window);
+        promote(cx, window);
+        for step in 0..12 {
+            // The animation's frame: it notifies the view, and the rows ask
+            // for the next one from their prepaint.
+            let frame = with_window(cx, window, |window, _| window.fast_layers.frame);
+            handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+            if with_window(cx, window, |window, _| window.fast_layers.frame) == frame {
+                draw(cx, window);
+            }
+            let decision = decision(cx, window).expect("the list decided");
+            assert_ne!(decision, Decision::Bypass, "step {step}");
+        }
         assert_eq!(
             with_window(cx, window, |window, _| window.layout_stats().layers_demoted),
             0
@@ -2180,19 +2299,24 @@ mod list {
     }
 
     #[crate::test]
-    fn an_animating_row_view_keeps_the_list_off_its_layer(cx: &mut TestAppContext) {
+    fn an_animating_row_view_keeps_its_list_composited(cx: &mut TestAppContext) {
         if !crate::fast::layers::COMPILED {
             return;
         }
         let (window, ticker) = ticker_page(cx, true, false);
         // The ticker asks for an animation frame each time it renders, and
         // is notified each frame, as the animation frame it asked for would
-        // have it: what it draws changes every frame, and the list is drawn
-        // on today's path, as a div whose content view animates is.
-        for step in 0..4 {
+        // have it: its notification is its row's, which renders again into
+        // the tiles it occupies while the rest of the list composites,
+        // instead of the layer being dropped for the animation.
+        for step in 0..20 {
             ticker.update(cx, |_, cx| cx.notify());
             wheel(cx, window, -2.);
-            assert_eq!(decision(cx, window), Some(Decision::Bypass), "step {step}");
+            assert_eq!(
+                decision(cx, window),
+                Some(Decision::Composite),
+                "step {step}"
+            );
         }
     }
 
