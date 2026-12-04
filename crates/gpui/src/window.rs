@@ -1969,6 +1969,11 @@ impl Window {
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
                 }
+                // A request queued before the app removed the window has nothing
+                // to draw: the platform destroys that window a turn later.
+                if crate::fast::misc::reentrant_window::window_is_gone(handle, &cx) {
+                    return;
+                }
                 // Take the deferred flag first: `||` short-circuits, and leaving
                 // the flag set when this request already forces a render would
                 // force a second, redundant render on the next frame.

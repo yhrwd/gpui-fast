@@ -16,6 +16,9 @@
 //!   update sends `WM_SHOWWINDOW`, whose handler draws at once) is skipped,
 //!   and the window is refreshed once the app is free, so the frame it
 //!   asked for is drawn ([`defer_frame_request`]);
+//! - a frame request for a window the app has already removed is dropped
+//!   ([`window_is_gone`]): the platform destroys that window a turn later, and
+//!   each of the callback's updates would report "window not found";
 //! - resize, move and display change are coalesced: only the latest state
 //!   matters, and `bounds_changed` / `display_changed` read it from the
 //!   platform window when they run, so one deferred run replaces any number;
@@ -70,6 +73,18 @@ pub(crate) fn defer_frame_request(handle: AnyWindowHandle, cx: &AsyncApp) -> boo
         refresh_when_free(handle, cx.clone());
     }
     true
+}
+
+/// Whether the app no longer holds window `handle`. A frame request queued
+/// before the app removed the window reaches its callback while the platform
+/// still has the window (it is destroyed a turn later), and each of the
+/// callback's updates then reports "window not found". A released app is not a
+/// gone window: the request runs and reports that the app is gone, as upstream
+/// does.
+pub(crate) fn window_is_gone(handle: AnyWindowHandle, cx: &AsyncApp) -> bool {
+    cx.app
+        .upgrade()
+        .is_some_and(|app| !app.borrow().windows.contains_key(handle.window_id()))
 }
 
 /// Refreshes window `handle` on the next main-thread turn, retrying each

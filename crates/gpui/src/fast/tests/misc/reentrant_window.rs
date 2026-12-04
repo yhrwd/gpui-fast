@@ -171,3 +171,30 @@ fn a_frame_request_during_a_borrow_is_skipped_and_drawn_after_it(cx: &mut TestAp
         "the frame asked for is drawn once"
     );
 }
+
+#[crate::test]
+fn a_frame_request_for_a_removed_window_is_dropped(cx: &mut TestAppContext) {
+    let renders = Rc::new(Cell::new(0));
+    let window = cx.add_window({
+        let renders = renders.clone();
+        move |_, _| Counter(renders)
+    });
+    cx.run_until_parked();
+    let platform = cx.test_window(window.into());
+    let async_cx = cx.to_async();
+    assert!(!crate::fast::misc::reentrant_window::window_is_gone(
+        window.into(),
+        &async_cx
+    ));
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    assert!(crate::fast::misc::reentrant_window::window_is_gone(
+        window.into(),
+        &async_cx
+    ));
+    // The platform still holds the window; the request finds nothing to draw.
+    platform.simulate_frame_request(RequestFrameOptions::default());
+    cx.run_until_parked();
+    assert_eq!(renders.get(), 1, "a removed window is not drawn again");
+}
